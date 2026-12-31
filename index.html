@@ -807,8 +807,8 @@ function drawAsciiMosaic(st) {
 
   // Dòng trạng thái kiểu terminal tự thích nghi theo chiều rộng màn hình
   const hint = selectedDaisyIdx !== null
-    ? (W < 480 ? "@ascthitics · click pluck · Esc · R" : "@ascthitics · click to pluck · Esc back · R replay")
-    : (W < 480 ? "@ascthitics · click daisy · drag · R" : "@ascthitics · click daisy to pluck · drag to rotate · R replay");
+    ? (W < 480 ? "@lateboy · click pluck · Esc · R" : "@lateboy · click to pluck · Esc back · R replay")
+    : (W < 480 ? "@lateboy · click daisy · drag · R" : "@lateboy · click daisy to pluck · drag to rotate · R replay");
   const statusLine = `${st.phase.padEnd(14, " ")} daisies ${st.landed}/15   petals left ${st.petalsLeft}`;
   const maxChars = Math.max(hint.length, statusLine.length);
   const sx = Math.max(16, Math.min(baseX + 8, W * 0.06));
