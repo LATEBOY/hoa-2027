@@ -1,0 +1,1533 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ASCII Bouquet</title>
+<style>
+  :root { --bg: #040508; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 100%; height: 100%; background: var(--bg); overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<script>
+"use strict";
+
+const cv = document.getElementById("c");
+const ctx = cv.getContext("2d");
+
+let W = 0, H = 0, DPR = 1;
+let startTime = performance.now();
+const TAU = Math.PI * 2;
+
+function fit() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = Math.max(1, cv.clientWidth || window.innerWidth);
+  H = Math.max(1, cv.clientHeight || window.innerHeight);
+  cv.width = Math.round(W * DPR);
+  cv.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener("resize", fit);
+
+// ============ LƯỚI CHỮ ASCII RGB (TƯƠNG TỰ DAISIES.PY) ============
+const COLS = 140;
+const ROWS = 124;
+const SCALE = 4;
+const CW = COLS * SCALE;
+const CH = ROWS * SCALE;
+
+const hiCanvas = document.createElement("canvas");
+hiCanvas.width = CW;
+hiCanvas.height = CH;
+const hctx = hiCanvas.getContext("2d");
+
+const loCanvas = document.createElement("canvas");
+loCanvas.width = COLS;
+loCanvas.height = ROWS;
+const lctx = loCanvas.getContext("2d", { willReadFrequently: true });
+
+let pixels = null;
+const lastLayout = { baseX: 0, baseY: 0, cellW: 4, cellH: 4 };
+
+function clamp01(v) { return Math.max(0, Math.min(1, v)); }
+function smooth(v) {
+  const x = clamp01(v);
+  return x * x * (3 - 2 * x);
+}
+function easeOutBack(v) {
+  const x = clamp01(v) - 1;
+  return 1 + 2.2 * x * x * x + 1.2 * x * x;
+}
+
+// Trạng thái xoay 3D (mặc định lắc nhẹ quanh chính diện; kéo chuột để xoay tự do 360°)
+let rotY = 0;
+let rotX = 0.06;
+let userControl = false;
+let velY = 0;
+let dragging = false;
+let downX = 0, downY = 0, movedDist = 0;
+let lastX = 0, lastY = 0, lastFrameTime = performance.now();
+
+// Trạng thái chọn hoa, camera zoom & ngắt cánh tương tác
+const daisyScreenPts = Array.from({ length: 15 }, () => ({
+  x: 0, y: 0, r: 0, rawHiX: 0, rawHiY: 0, hiX: 0, hiY: 0, hiR: 0, z: -999, valid: false
+}));
+let hoverDaisyIdx = null;
+let selectedDaisyIdx = null;
+let autoStarIdx = 14;
+let selectedPetalsLeft = 21;
+let selectedPhase = "in bloom";
+let lastPluckTime = 0;
+let lastPluckLabelTime = -999;
+let lastPluckedLabel = "";
+let pluckPulse = 0;
+let pluckPulseTime = 0;
+let waitStartTime = 0;
+let fwStartTime = 0;
+const cam = { x: CW / 2, y: CH * 0.50, zoom: 1 };
+
+// 15 bông hoa cúc xếp vòm cao nhiều tầng nằm gọn trong lòng bó giấy thon dài [x, y, z, bán kính, góc nghiêng, thời điểm cắm vào]
+const DAISIES = [
+  [-46,  78, -32, 32, -0.16, 1.25],
+  [  2,  66, -26, 34,  0.04, 1.36],
+  [ 50,  80, -30, 32,  0.18, 1.47],
+  [-86, 114, -12, 30, -0.26, 1.58],
+  [ 88, 116, -14, 30,  0.26, 1.69],
+  [-34, 112,  18, 36, -0.10, 1.80],
+  [ 32, 108,  22, 36,  0.12, 1.91],
+  [-76, 152,  22, 32, -0.20, 2.02],
+  [ 78, 154,  20, 32,  0.20, 2.13],
+  [ -2, 148,  48, 40, -0.02, 2.24],
+  [-44, 186,  44, 33, -0.14, 2.35],
+  [ 46, 184,  42, 33,  0.14, 2.46],
+  [-70, 192,  16, 27, -0.22, 2.57],
+  [ 72, 192,  14, 27,  0.22, 2.68],
+  [  6, 204,  64, 40,  0.04, 2.79] // Bông chính (STAR)
+];
+
+function rot3D(x, y, z, ry, rx) {
+  const cy = Math.cos(ry), sy = Math.sin(ry);
+  const x1 = x * cy + z * sy;
+  const z1 = z * cy - x * sy;
+  const py = y - 235;
+  const cxp = Math.cos(rx), sxp = Math.sin(rx);
+  const y2 = py * cxp - z1 * sxp + 235;
+  const z2 = py * sxp + z1 * cxp;
+  const p = 1 + z2 / 560;
+  return { x: CW / 2 + x1 * p, y: y2, z: z2, s: p };
+}
+
+function drawDaisy(o, rad, faceCos, sway, seed, petalsLeft, sparkle, centerScale = 1) {
+  const nPetals = 21;
+  const tiltY = Math.max(0.28, Math.abs(faceCos));
+  o.save();
+  o.scale(1, tiltY);
+
+  if (faceCos < -0.15) {
+    o.fillStyle = "#2d6b32";
+    o.beginPath();
+    o.arc(0, 0, rad * 0.28, 0, TAU);
+    o.fill();
+  } else {
+    // Bóng đổ tối phía sau mỗi bông hoa giúp tách lớp từng bông rõ rệt
+    const sh = o.createRadialGradient(0, 0, rad * 0.2, 0, 0, rad * 1.06);
+    sh.addColorStop(0, "rgba(12,18,30,0.65)");
+    sh.addColorStop(0.75, "rgba(12,18,30,0.35)");
+    sh.addColorStop(1, "rgba(12,18,30,0)");
+    o.fillStyle = sh;
+    o.beginPath();
+    o.arc(0, 0, rad * 1.06, 0, TAU);
+    o.fill();
+  }
+
+  for (let i = 0; i < nPetals; i++) {
+    if (petalsLeft !== null && i >= petalsLeft) continue;
+    const pass = i % 2;
+    const a = (i / nPetals) * TAU + sway * 0.05 + Math.sin(seed + i * 1.7) * 0.03;
+    const len = rad * (pass === 0 ? 0.94 : 1.0) * (0.94 + 0.06 * Math.cos(i * 2.3 + seed));
+    const wid = rad * 0.17;
+
+    o.save();
+    o.rotate(a);
+    const g = o.createLinearGradient(0, -rad * 0.14, 0, -len);
+    if (pass === 0 || faceCos < 0) {
+      g.addColorStop(0, "#5c6d87");
+      g.addColorStop(0.35, "#b7c5d8");
+      g.addColorStop(1, "#edf2f8");
+    } else {
+      g.addColorStop(0, "#9fb1c9");
+      g.addColorStop(0.22, "#f6f9fe");
+      g.addColorStop(1, "#ffffff");
+    }
+    o.fillStyle = g;
+    o.beginPath();
+    o.moveTo(0, -rad * 0.12);
+    o.bezierCurveTo(wid, -len * 0.42, wid * 0.92, -len * 0.92, 0, -len);
+    o.bezierCurveTo(-wid * 0.92, -len * 0.92, -wid, -len * 0.42, 0, -rad * 0.12);
+    o.closePath();
+    o.fill();
+    o.strokeStyle = "rgba(35,50,75,0.48)";
+    o.lineWidth = 1.4;
+    o.stroke();
+    o.restore();
+  }
+
+  // Nhụy vàng 3D có viền tách rõ (thu nhỏ/cô đặc khi chuyển hóa thành pháo hoa)
+  if (faceCos >= -0.15) {
+    if (centerScale > 0.03) {
+      const cr = rad * 0.28 * centerScale;
+      const cg = o.createRadialGradient(-cr * 0.25, -cr * 0.25, cr * 0.1, 0, 0, cr);
+      cg.addColorStop(0, "#ffffff");
+      cg.addColorStop(0.35, "#fff394");
+      cg.addColorStop(0.75, "#ffd41f");
+      cg.addColorStop(1, "#965204");
+      o.fillStyle = cg;
+      o.beginPath();
+      o.arc(0, 0, cr, 0, TAU);
+      o.fill();
+      o.strokeStyle = "rgba(110,60,4,0.65)";
+      o.lineWidth = 1.6 * centerScale;
+      o.stroke();
+    }
+
+    // Vòng đốm sáng vàng khi kết thúc đếm cánh (ảnh 9)
+    if (sparkle > 0) {
+      o.fillStyle = `rgba(255, 248, 120, ${sparkle})`;
+      for (let k = 0; k < 12; k++) {
+        const ka = (k / 12) * TAU + sway * 0.5;
+        const kr = rad * (0.58 + 0.08 * Math.sin(k * 3 + sway * 4));
+        o.beginPath();
+        o.arc(Math.cos(ka) * kr, Math.sin(ka) * kr, rad * 0.09, 0, TAU);
+        o.fill();
+      }
+    }
+  } else {
+    o.fillStyle = "#367a3b";
+    o.beginPath();
+    o.arc(0, 0, rad * 0.22, 0, TAU);
+    o.fill();
+  }
+  o.restore();
+}
+
+function drawLeafBlade(o, len, wid) {
+  const g = o.createLinearGradient(0, 0, len, 0);
+  g.addColorStop(0, "#173d1d");
+  g.addColorStop(0.6, "#3f8c36");
+  g.addColorStop(1, "#275925");
+  o.fillStyle = g;
+  o.beginPath();
+  o.moveTo(0, 0);
+  o.bezierCurveTo(len * 0.3, -wid, len * 0.78, -wid * 0.75, len, 0);
+  o.bezierCurveTo(len * 0.78, wid * 0.75, len * 0.3, wid, 0, 0);
+  o.closePath();
+  o.fill();
+}
+
+function drawGoldBow(o, bx, by, sway, k) {
+  if (k <= 0.02) return;
+  o.save();
+  o.translate(bx, by);
+  o.scale(k, k);
+
+  // Hai dải ruy-băng tách rời có khe hở giữa và đuôi én sắc nét (~64px)
+  for (const dir of [-1, 1]) {
+    o.save();
+    o.rotate(dir * 0.16 + sway * 0.03 * dir);
+    const tg = o.createLinearGradient(dir * 4, 4, dir * 22, 64);
+    tg.addColorStop(0, "#9c6806");
+    tg.addColorStop(0.28, "#f7d44c");
+    tg.addColorStop(0.65, "#d69a15");
+    tg.addColorStop(1, "#875904");
+    o.fillStyle = tg;
+    o.beginPath();
+    o.moveTo(dir * 3, 6);
+    o.quadraticCurveTo(dir * 14, 32, dir * 22, 64);
+    o.lineTo(dir * 12, 53);
+    o.lineTo(dir * 4, 65);
+    o.quadraticCurveTo(dir * 5, 34, dir * 1, 8);
+    o.closePath();
+    o.fill();
+    o.strokeStyle = "rgba(65,38,2,0.8)";
+    o.lineWidth = 1.8;
+    o.stroke();
+
+    // Vệt sáng dọc dải ruy-băng
+    o.strokeStyle = "rgba(255,248,180,0.45)";
+    o.lineWidth = 1.6;
+    o.beginPath();
+    o.moveTo(dir * 5, 14);
+    o.quadraticCurveTo(dir * 12, 38, dir * 15, 60);
+    o.stroke();
+    o.restore();
+  }
+
+  // Hai tai nơ lụa vàng có nếp gấp thắt eo 3D
+  for (const dir of [-1, 1]) {
+    o.save();
+    o.scale(dir, 1);
+    const lg = o.createRadialGradient(26, -8, 3, 28, -2, 42);
+    lg.addColorStop(0, "#fff9b8");
+    lg.addColorStop(0.4, "#f5c836");
+    lg.addColorStop(0.82, "#bd820e");
+    lg.addColorStop(1, "#784c04");
+    o.fillStyle = lg;
+    o.beginPath();
+    o.moveTo(6, -3);
+    o.bezierCurveTo(20, -28, 52, -30, 50, -2);
+    o.bezierCurveTo(52, 24, 20, 20, 6, 4);
+    o.closePath();
+    o.fill();
+    o.strokeStyle = "rgba(65,38,2,0.8)";
+    o.lineWidth = 1.8;
+    o.stroke();
+
+    // 2 nếp gấp lõm tạo cảm giác thắt chặt ở gốc tai nơ
+    o.strokeStyle = "rgba(95,55,4,0.72)";
+    o.lineWidth = 2.0;
+    o.beginPath();
+    o.moveTo(9, -1);
+    o.quadraticCurveTo(22, -6, 36, -9);
+    o.moveTo(9, 2);
+    o.quadraticCurveTo(21, 5, 34, 7);
+    o.stroke();
+    o.restore();
+  }
+
+  // Nút thắt vuông bo góc nổi khối sáng ở giữa
+  const kg = o.createRadialGradient(-3, -4, 1, 0, 0, 12);
+  kg.addColorStop(0, "#fffbe0");
+  kg.addColorStop(0.5, "#f5c632");
+  kg.addColorStop(1, "#8c5b05");
+  o.fillStyle = kg;
+  o.beginPath();
+  o.roundRect(-9, -9, 18, 18, 5);
+  o.fill();
+  o.strokeStyle = "rgba(65,38,2,0.85)";
+  o.lineWidth = 2;
+  o.stroke();
+  o.restore();
+}
+
+const LOOP_DURATION = 18.5;
+
+function getState(t) {
+  if (selectedDaisyIdx !== null) {
+    const waiting = selectedPhase === "waiting";
+    const hpnyActive = selectedPhase === "HPNY 2027";
+    return {
+      loopT: t,
+      landed: DAISIES.length,
+      phase: selectedPhase,
+      petalsLeft: selectedPetalsLeft,
+      waiting,
+      waitProgress: waiting ? clamp01((t - waitStartTime) / 1.0) : 0,
+      hpnyActive,
+      hpnyElapsed: hpnyActive ? Math.max(0, t - fwStartTime) : 0
+    };
+  }
+
+  if (t < 1.35) {
+    return { loopT: t, landed: DAISIES.filter(d => t >= d[5] + 0.45).length, phase: "wrapping", petalsLeft: 21, waiting: false, waitProgress: 0, hpnyActive: false, hpnyElapsed: 0 };
+  }
+  if (t < 3.35) {
+    return { loopT: t, landed: DAISIES.filter(d => t >= d[5] + 0.45).length, phase: "tossed in", petalsLeft: 21, waiting: false, waitProgress: 0, hpnyActive: false, hpnyElapsed: 0 };
+  }
+  if (t < 4.35) {
+    return { loopT: t, landed: DAISIES.length, phase: "tying bow", petalsLeft: 21, waiting: false, waitProgress: 0, hpnyActive: false, hpnyElapsed: 0 };
+  }
+  return { loopT: t, landed: DAISIES.length, phase: "in bloom", petalsLeft: 21, waiting: false, waitProgress: 0, hpnyActive: false, hpnyElapsed: 0 };
+}
+
+// Tọa độ màn hình thực tế của nhụy bông hoa được chọn (hoặc bông chính)
+const starHiPos = { x: CW / 2, y: CH * 0.45, valid: false };
+const starScreenPos = { x: 0, y: 0, valid: false };
+
+function renderBouquetPose(t, st) {
+  starHiPos.valid = false;
+  for (let i = 0; i < daisyScreenPts.length; i++) daisyScreenPts[i].valid = false;
+
+  const o = hctx;
+  const cx = CW / 2;
+  const sway = Math.sin(t * 1.15);
+  const animT = selectedDaisyIdx !== null ? 6.0 : st.loopT;
+  const flyIn = smooth(animT / 0.50);
+  const curl = smooth((animT - 0.40) / 0.92);
+  const ribbonWrap = smooth((animT - 3.25) / 0.45);
+  const bowK = easeOutBack((animT - 3.65) / 0.55);
+
+  o.save();
+  o.fillStyle = "#000";
+  o.fillRect(0, 0, CW, CH);
+
+  o.translate(cx, CH * 0.50);
+  o.scale(cam.zoom * 0.90, cam.zoom * 0.90);
+  o.translate(-cam.x, -cam.y);
+
+  const items = [];
+  const dxBlue = -(1 - flyIn) * 260;
+  const dxWhite = (1 - flyIn) * 260;
+  const dyFly = (1 - flyIn) * 40;
+
+  // 1. Tấm vải xanh từ trái & tấm trắng từ phải bay vào rồi cuộn tròn thành phễu 2 lớp khép kín 360°
+  const SEG = 64;
+  const angDist = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
+  const bendSheet = (u, rTarget, y, dx = 0, dy = 0) => {
+    const phi = Math.max(0.002, curl * TAU);
+    const arcW = rTarget * 2.55;
+    const R = (arcW / phi) * (1 - curl) + rTarget * curl;
+    const s = (u - 0.5) * phi;
+    const cx3 = curl < 0.999
+      ? (R * Math.sin(s)) * (1 - curl) + Math.cos((u - 0.5) * TAU + Math.PI * 0.5) * rTarget * curl
+      : Math.cos((u - 0.5) * TAU + Math.PI * 0.5) * rTarget;
+    const cz3 = curl < 0.999
+      ? (-R * (1 - Math.cos(s)) * 0.45) * (1 - curl) + Math.sin((u - 0.5) * TAU + Math.PI * 0.5) * rTarget * curl
+      : Math.sin((u - 0.5) * TAU + Math.PI * 0.5) * rTarget;
+    return rot3D(cx3 + dx, y + dy, cz3, rotY, rotX);
+  };
+  const outerProfile = a => {
+    const back = Math.max(0, -Math.sin(a));
+    const side = Math.pow(Math.abs(Math.cos(a)), 1.6);
+    const fold = Math.sin(a * 12) * 1.8 * curl;
+    const flatR = 128; // chiều rộng đều nhau thành tấm vải chữ nhật khi curl = 0
+    return {
+      rTop: flatR * (1 - curl) + (118 + back * 12 + side * 8 + fold) * curl,
+      yTop: 155 * (1 - curl) + (224 - back * 46 - side * 16) * curl,
+      rWaist: flatR * (1 - curl) + 26 * curl,
+      yWaist: 300 * (1 - curl) + 328 * curl,
+      rBot: flatR * (1 - curl) + 35 * curl,
+      yBot: 365 * (1 - curl) + 382 * curl
+    };
+  };
+  const innerProfile = a => {
+    const out = outerProfile(a);
+    const earL = Math.exp(-Math.pow(angDist(a, -2.35), 2) / 0.30);
+    const earR = Math.exp(-Math.pow(angDist(a, -0.79), 2) / 0.30);
+    const earPeak = Math.max(earL, earR);
+    return {
+      rTop: out.rTop - 7,
+      yTop: out.yTop - 10 - earPeak * 22 * curl,
+      rWaist: out.rWaist - 4,
+      yWaist: out.yWaist
+    };
+  };
+
+  const shadeOut = ang => {
+    const base = 0.5 + 0.5 * Math.cos(ang + rotY - 0.5);
+    const pleats = Math.sin(ang * 12) * 0.06;
+    return clamp01(base + pleats);
+  };
+
+  for (let i = 0; i < SEG; i++) {
+    const u0 = i / SEG;
+    const u1 = (i + 1) / SEG;
+    const a0 = (u0 - 0.5) * TAU + Math.PI * 0.5;
+    const a1 = (u1 - 0.5) * TAU + Math.PI * 0.5;
+    const l0 = shadeOut(a0), l1 = shadeOut(a1);
+    const crease = Math.sin(a0 * 14);
+
+    // Lớp trong: giấy lót trắng bay từ phải vào rồi cuộn vào bên trong
+    const in0 = innerProfile(a0), in1 = innerProfile(a1);
+    const ip0 = bendSheet(u0, in0.rTop, in0.yTop, dxWhite, dyFly);
+    const ip1 = bendSheet(u1, in1.rTop, in1.yTop, dxWhite, dyFly);
+    const im1 = bendSheet(u1, in1.rWaist, in1.yWaist, dxWhite, dyFly);
+    const im0 = bendSheet(u0, in0.rWaist, in0.yWaist, dxWhite, dyFly);
+    const inZ = (ip0.z + ip1.z + im0.z + im1.z) * 0.25;
+
+    items.push({
+      z: inZ + (curl < 0.35 ? 2 : 0),
+      draw() {
+        const pleatShade = Math.round(crease * 14);
+        const g = o.createLinearGradient(ip0.x, ip0.y, im0.x, im0.y);
+        g.addColorStop(0, `rgb(${Math.min(255, 240 + pleatShade)},${Math.min(255, 244 + pleatShade)},255)`);
+        g.addColorStop(0.55, `rgb(${198 + pleatShade},${210 + pleatShade},${228 + pleatShade})`);
+        g.addColorStop(1, "#6c809c");
+        o.fillStyle = g;
+        o.beginPath();
+        o.moveTo(ip0.x, ip0.y);
+        o.lineTo(ip1.x, ip1.y);
+        o.lineTo(im1.x, im1.y);
+        o.lineTo(im0.x, im0.y);
+        o.closePath();
+        o.fill();
+
+        // Đường vân nếp gấp nan quạt trên giấy trắng
+        if (i % 2 === 0) {
+          o.strokeStyle = crease > 0 ? "rgba(255,255,255,0.45)" : "rgba(75,95,125,0.32)";
+          o.lineWidth = 1.4;
+          o.beginPath();
+          o.moveTo(ip0.x, ip0.y);
+          o.lineTo(im0.x, im0.y);
+          o.stroke();
+        }
+        o.strokeStyle = "#485870";
+        o.lineWidth = 2.6;
+        o.beginPath();
+        o.moveTo(ip0.x, ip0.y);
+        o.lineTo(ip1.x, ip1.y);
+        o.stroke();
+      }
+    });
+
+    // Lớp ngoài: tấm vải xanh dương bay từ trái vào rồi cuộn tròn ôm bó hoa
+    const t0 = outerProfile(a0), t1 = outerProfile(a1);
+    const p0 = bendSheet(u0, t0.rTop, t0.yTop, dxBlue, dyFly);
+    const p1 = bendSheet(u1, t1.rTop, t1.yTop, dxBlue, dyFly);
+    const m1 = bendSheet(u1, t1.rWaist, t1.yWaist, dxBlue, dyFly);
+    const m0 = bendSheet(u0, t0.rWaist, t0.yWaist, dxBlue, dyFly);
+    const b1 = bendSheet(u1, t1.rBot, t1.yBot, dxBlue, dyFly);
+    const b0 = bendSheet(u0, t0.rBot, t0.yBot, dxBlue, dyFly);
+    const zMid = (p0.z + p1.z + m0.z + m1.z) * 0.25;
+
+    items.push({
+      z: zMid,
+      draw() {
+        const g = o.createLinearGradient(p0.x, p0.y, p1.x, p1.y);
+        const c = l => `rgb(${Math.round(52 + l * 82)},${Math.round(106 + l * 94)},${Math.round(170 + l * 80)})`;
+        g.addColorStop(0, c(l0));
+        g.addColorStop(1, c(l1));
+        o.fillStyle = g;
+        o.beginPath();
+        o.moveTo(p0.x, p0.y);
+        o.lineTo(p1.x, p1.y);
+        o.lineTo(m1.x, m1.y);
+        o.lineTo(m0.x, m0.y);
+        o.closePath();
+        o.fill();
+
+        if (i % 2 === 0) {
+          o.strokeStyle = crease > 0 ? "rgba(180,220,255,0.28)" : "rgba(20,42,74,0.34)";
+          o.lineWidth = 1.4;
+          o.beginPath();
+          o.moveTo(p0.x, p0.y);
+          o.lineTo(m0.x, m0.y);
+          o.stroke();
+        }
+        o.strokeStyle = "#1f3e66";
+        o.lineWidth = 2.4;
+        o.beginPath();
+        o.moveTo(p0.x, p0.y);
+        o.lineTo(p1.x, p1.y);
+        o.stroke();
+      }
+    });
+
+    // Chân váy giấy gói xanh dương dưới eo (vẽ đủ 64 lát khép kín)
+    items.push({
+      z: (m0.z + m1.z + b0.z + b1.z) * 0.25,
+      draw() {
+        const g = o.createLinearGradient(m0.x, m0.y, m1.x, m1.y);
+        const c = l => `rgb(${Math.round(46 + l * 70)},${Math.round(94 + l * 84)},${Math.round(156 + l * 78)})`;
+        g.addColorStop(0, c(l0));
+        g.addColorStop(1, c(l1));
+        o.fillStyle = g;
+        o.beginPath();
+        o.moveTo(m0.x, m0.y);
+        o.lineTo(m1.x, m1.y);
+        o.lineTo(b1.x, b1.y);
+        o.lineTo(b0.x, b0.y);
+        o.closePath();
+        o.fill();
+        if (i % 2 === 0) {
+          o.strokeStyle = crease > 0 ? "rgba(180,220,255,0.22)" : "rgba(20,42,74,0.3)";
+          o.lineWidth = 1.2;
+          o.beginPath();
+          o.moveTo(m0.x, m0.y);
+          o.lineTo(b0.x, b0.y);
+          o.stroke();
+        }
+      }
+    });
+
+    // Dây ruy-băng vàng quấn dần quanh eo sau khi cắm xong hoa
+    if (ribbonWrap > i / SEG) {
+      const rWaist = 28;
+      const w0 = rot3D(Math.cos(a0) * rWaist, 323, Math.sin(a0) * rWaist, rotY, rotX);
+      const w1 = rot3D(Math.cos(a1) * rWaist, 323, Math.sin(a1) * rWaist, rotY, rotX);
+      const w1b = rot3D(Math.cos(a1) * (rWaist + 1), 333, Math.sin(a1) * (rWaist + 1), rotY, rotX);
+      const w0b = rot3D(Math.cos(a0) * (rWaist + 1), 333, Math.sin(a0) * (rWaist + 1), rotY, rotX);
+      items.push({
+        z: (w0.z + w1.z) * 0.5 + 4,
+        draw() {
+          o.fillStyle = `rgb(${Math.round(195 + l0 * 60)},${Math.round(145 + l0 * 65)},28)`;
+          o.beginPath();
+          o.moveTo(w0.x, w0.y);
+          o.lineTo(w1.x, w1.y);
+          o.lineTo(w1b.x, w1b.y);
+          o.lineTo(w0b.x, w0b.y);
+          o.closePath();
+          o.fill();
+        }
+      });
+    }
+  }
+
+  // 2 nụ hoa cúc trắng gắn sát mép bó bằng cuống xanh (không bao giờ bay lơ lửng)
+  for (const [bx, by, bz, ba] of [[-102, 182, -4, -0.55], [108, 158, -4, 0.62]]) {
+    const k = smooth((animT - 2.2) / 0.6);
+    if (k <= 0.02) continue;
+    const pt = rot3D(bx, by, bz, rotY, rotX);
+    const stemEnd = rot3D(bx * 0.55, by + 35, bz, rotY, rotX);
+    items.push({
+      z: pt.z,
+      draw() {
+        o.strokeStyle = "#26632b";
+        o.lineWidth = 3.5 * pt.s;
+        o.beginPath();
+        o.moveTo(stemEnd.x, stemEnd.y);
+        o.lineTo(pt.x, pt.y);
+        o.stroke();
+        o.save();
+        o.translate(pt.x, pt.y);
+        o.rotate(ba * Math.cos(rotY));
+        o.scale(pt.s * k, pt.s * k);
+        o.fillStyle = "#f2f6fc";
+        o.beginPath();
+        o.ellipse(0, -4, 7.5, 11, 0, 0, TAU);
+        o.fill();
+        o.fillStyle = "#2b6b30";
+        o.beginPath();
+        o.arc(0, 5, 6.5, 0, Math.PI);
+        o.fill();
+        o.restore();
+      }
+    });
+  }
+
+  // 2. Lá xanh 3D gắn sát vào mép bó hoa (không bị rời)
+  [
+    [-98, 182,  10, -2.55, 58], [ 98, 184, -10, -0.55, 58],
+    [-88, 118, -18, -2.38, 52], [ 90, 120,  18, -0.74, 52],
+    [-74, 202,  28, -2.25, 54], [ 76, 204, -28, -0.88, 54],
+    [-102, 148, -12, -2.75, 52], [102, 146,  12, -0.38, 52]
+  ].forEach(([lx, ly, lz, ang, len], i) => {
+    const k = smooth((animT - 1.0 - i * 0.12) / 0.6);
+    if (k <= 0.02) return;
+    const pt = rot3D(lx, ly, lz, rotY, rotX);
+    items.push({
+      z: pt.z,
+      draw() {
+        o.save();
+        o.translate(pt.x, pt.y);
+        o.rotate(ang + Math.sin(t * 1.4 + i) * 0.05);
+        o.scale(pt.s * k, pt.s * k);
+        drawLeafBlade(o, len, 17);
+        o.restore();
+      }
+    });
+  });
+
+  // 3. 15 bông hoa cúc rơi từ trên xuống (tossed in) + nảy nhẹ + cuống xanh
+  const activeIdx = selectedDaisyIdx !== null ? selectedDaisyIdx : autoStarIdx;
+  DAISIES.forEach(([fx, fy, fz, fr, frot, tStart], i) => {
+    const u = clamp01((animT - tStart) / 0.55);
+    if (u <= 0) return;
+    const fall = smooth(u);
+    const dtLand = Math.max(0, animT - (tStart + 0.55));
+    const bounce = Math.exp(-dtLand * 6) * Math.sin(dtLand * 18) * 10;
+    const curY = fy - (1 - fall) * 170 + bounce;
+    const bob = Math.sin(t * 1.4 + i * 0.8) * 2.0;
+
+    const pt = rot3D(fx, curY + bob, fz, rotY, rotX);
+    const basePt = rot3D(fx * 0.12, 330, fz * 0.12, rotY, rotX);
+
+    const nx = fx * 0.45, ny = (fy - 210) * 0.45, nz = fz + 85;
+    const nLen = Math.hypot(nx, ny, nz) || 1;
+    const nRot = rot3D(nx / nLen * 100, 235 + ny / nLen * 100, nz / nLen * 100, rotY, rotX);
+    const faceCos = nRot.z / 100;
+
+    const ds = daisyScreenPts[i];
+    ds.rawHiX = pt.x;
+    ds.rawHiY = pt.y;
+    const sEff = cam.zoom * 0.90;
+    ds.hiX = cx + (pt.x - cam.x) * sEff;
+    ds.hiY = CH * 0.50 + (pt.y - cam.y) * sEff;
+    ds.hiR = fr * pt.s * sEff;
+    ds.z = pt.z;
+    ds.valid = fall > 0.4;
+
+    const isStar = i === activeIdx;
+    const pLeft = isStar ? st.petalsLeft : null;
+    let sparkle = 0;
+    let centerScale = 1;
+    if (isStar) {
+      starHiPos.x = ds.hiX;
+      starHiPos.y = ds.hiY;
+      starHiPos.valid = true;
+      if (st.waiting) {
+        const wp = smooth(st.waitProgress);
+        sparkle = 0.55 + 0.45 * wp;
+        centerScale = 1 - wp * 0.48;
+      } else if (st.hpnyActive) {
+        centerScale = Math.max(0, 0.52 * (1 - smooth(st.hpnyElapsed / 0.35)));
+      } else if (selectedDaisyIdx === null && st.loopT >= 10.4 && st.loopT < 10.6) {
+        sparkle = smooth((st.loopT - 10.4) / 0.2) * 0.5;
+      }
+    }
+
+    const isHover = i === hoverDaisyIdx && selectedDaisyIdx === null;
+    const isFocus = i === selectedDaisyIdx && selectedPhase !== "HPNY 2027";
+    const shakeAmt = (i === selectedDaisyIdx && pluckPulse > 0.005)
+      ? pluckPulse * Math.sin((t - pluckPulseTime) * 42)
+      : 0;
+    const radScale = isFocus ? 1.10 : (isHover ? 1.15 : 1.0);
+
+    // Cuống xanh nằm gọn bên trong lòng giấy gói (z nhỏ hơn mặt trước giấy xanh)
+    items.push({
+      z: Math.min(pt.z - 2, basePt.z - 12),
+      draw() {
+        o.strokeStyle = "#2b7332";
+        o.lineWidth = 4.2 * pt.s;
+        o.beginPath();
+        o.moveTo(basePt.x, basePt.y);
+        o.lineTo(pt.x + shakeAmt * 4, pt.y + Math.abs(shakeAmt) * 2);
+        o.stroke();
+      }
+    });
+
+    items.push({
+      z: isFocus ? 9999 : (isHover ? 500 : pt.z),
+      draw() {
+        if (isFocus) {
+          // Làm dịu nhẹ nền xung quanh để bông hoa được chọn nổi bật mà vẫn giữ bó hoa tươi sáng
+          o.save();
+          o.setTransform(1, 0, 0, 1, 0, 0);
+          o.fillStyle = "rgba(3, 5, 10, 0.28)";
+          o.fillRect(0, 0, CW, CH);
+          o.restore();
+        }
+        o.save();
+        o.translate(pt.x + shakeAmt * 5, pt.y + Math.abs(shakeAmt) * 2.5);
+        o.rotate(frot * Math.cos(rotY) + (1 - fall) * 1.2 + shakeAmt * 0.14);
+        if (isFocus || isHover) {
+          const glow = o.createRadialGradient(0, 0, fr * pt.s * 0.25, 0, 0, fr * pt.s * 1.45);
+          glow.addColorStop(0, isFocus ? "rgba(255, 245, 180, 0.35)" : "rgba(255, 235, 130, 0.45)");
+          glow.addColorStop(0.6, "rgba(255, 255, 255, 0.16)");
+          glow.addColorStop(1, "rgba(255, 255, 255, 0)");
+          o.fillStyle = glow;
+          o.beginPath();
+          o.arc(0, 0, fr * pt.s * 1.45, 0, TAU);
+          o.fill();
+        }
+        drawDaisy(o, fr * pt.s * radScale, faceCos, sway, i, pLeft, sparkle, centerScale);
+        o.restore();
+      }
+    });
+  });
+
+  // 4. Nơ vàng gắn nổi trước eo giấy (luôn nổi hẳn lên trên mọi lát giấy mặt trước)
+  const bowPt = rot3D(0, 328, 34, rotY, rotX);
+  const bowScaleX = Math.max(0.15, Math.abs(Math.cos(rotY)));
+  items.push({
+    z: bowPt.z + 220,
+    draw() {
+      if (bowPt.z < 4) return;
+      o.save();
+      o.translate(bowPt.x, bowPt.y);
+      o.scale(1.12 * bowPt.s * bowScaleX, 1.12 * bowPt.s);
+      drawGoldBow(o, 0, 0, sway, bowK);
+      o.restore();
+    }
+  });
+
+  items.sort((a, b) => a.z - b.z);
+  for (const item of items) item.draw();
+  o.restore();
+
+  lctx.clearRect(0, 0, COLS, ROWS);
+  lctx.drawImage(hiCanvas, 0, 0, COLS, ROWS);
+  pixels = lctx.getImageData(0, 0, COLS, ROWS).data;
+}
+
+function getMosaicMetrics() {
+  const cellW = Math.max(1.8, Math.min((W * 0.94) / COLS, (H * 0.86) / ROWS));
+  const cellH = cellW;
+  const baseX = (W - COLS * cellW) / 2;
+  const baseY = (H - ROWS * cellH) / 2;
+  lastLayout.baseX = baseX;
+  lastLayout.baseY = baseY;
+  lastLayout.cellW = cellW;
+  lastLayout.cellH = cellH;
+  return { cellW, cellH, baseX, baseY };
+}
+
+function drawAsciiMosaic(st) {
+  if (!pixels) return 0;
+
+  const { cellW, cellH, baseX, baseY } = getMosaicMetrics();
+  for (let i = 0; i < daisyScreenPts.length; i++) {
+    const ds = daisyScreenPts[i];
+    if (!ds.valid) continue;
+    ds.x = baseX + (ds.hiX / SCALE) * cellW;
+    ds.y = baseY + (ds.hiY / SCALE) * cellH;
+    ds.r = (ds.hiR / SCALE) * cellW;
+  }
+  starScreenPos.x = baseX + (starHiPos.x / SCALE) * cellW;
+  starScreenPos.y = baseY + (starHiPos.y / SCALE) * cellH;
+  starScreenPos.valid = starHiPos.valid;
+
+  ctx.save();
+  ctx.font = `700 ${Math.max(5, cellH * 0.92)}px ui-monospace, Menlo, Consolas, monospace`;
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "center";
+
+  let letters = 0;
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const i = (r * COLS + c) * 4;
+      const R = pixels[i], G = pixels[i + 1], B = pixels[i + 2];
+      const peak = Math.max(R, G, B);
+      if (peak < 18) continue;
+
+      // Chọn chữ theo chất liệu màu
+      let word = "daisy";
+      if (R > G + 25 && G > B + 40 && r > ROWS * 0.55) word = "bow";
+      else if (G > R + 18 && G > B + 12) word = "leaf";
+      else if (B > R + 12 && r > ROWS * 0.42) word = "paper";
+
+      const ch = word[(c + r * 2) % word.length];
+      const x = baseX + c * cellW;
+      const y = baseY + r * cellH;
+
+      // Tô nền ô sáng 82% + chữ nổi nhẹ giúp giữ màu rực rỡ và viền sắc nét như daisies.py
+      ctx.fillStyle = `rgb(${(R * 0.82) | 0},${(G * 0.82) | 0},${(B * 0.82) | 0})`;
+      ctx.fillRect(x, y, cellW + 0.4, cellH + 0.4);
+
+      const cr = peak > 210 ? 0.68 : 1.15;
+      ctx.fillStyle = `rgb(${Math.min(255, (R * cr) | 0)},${Math.min(255, (G * cr) | 0)},${Math.min(255, (B * cr) | 0)})`;
+      ctx.fillText(ch, x + cellW * 0.5, y + cellH * 0.55);
+      letters++;
+    }
+  }
+
+  // Dòng trạng thái kiểu terminal tự thích nghi theo chiều rộng màn hình
+  const hint = selectedDaisyIdx !== null
+    ? (W < 480 ? "@ascthitics · click pluck · Esc · R" : "@ascthitics · click to pluck · Esc back · R replay")
+    : (W < 480 ? "@ascthitics · click daisy · drag · R" : "@ascthitics · click daisy to pluck · drag to rotate · R replay");
+  const statusLine = `${st.phase.padEnd(14, " ")} daisies ${st.landed}/15   petals left ${st.petalsLeft}`;
+  const maxChars = Math.max(hint.length, statusLine.length);
+  const sx = Math.max(16, Math.min(baseX + 8, W * 0.06));
+  const availW = Math.max(160, W - sx - 16);
+  const baseFs = W >= 900
+    ? Math.max(14, Math.min(20, H * 0.022))
+    : Math.max(12, Math.min(18, H * 0.018));
+  const fs = W < 520
+    ? Math.max(9.5, Math.min(baseFs, availW / (maxChars * 0.62)))
+    : baseFs;
+  ctx.font = `500 ${fs}px ui-monospace, Menlo, Consolas, monospace`;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillStyle = "#9aa4b2";
+  const sy = Math.min(H - fs * 4.5, baseY + ROWS * cellH + 8);
+  ctx.fillText(hint, sx, sy);
+  ctx.fillStyle = "#e2e8f0";
+  ctx.fillText(statusLine, sx, sy + fs * 1.45);
+  ctx.fillStyle = "#64748b";
+  ctx.fillText(`letters ${letters.toLocaleString()}`, sx, sy + fs * 2.9);
+
+  ctx.restore();
+  return letters;
+}
+
+// ============ HOA RƠI, PHÁO HOA TỪ NHỤY & HPNY 2027 ============
+const AMBIENT_COUNT = 30;
+const ambientPetals = [];
+const pluckedPetals = [];
+const fireworkShells = [];
+const fireworkParticles = [];
+const FW_CHARS = ["@", "*", "+", ":", "."];
+const FW_REL_TIMES = [0, 0.45, 1.0, 1.7, 2.5, 3.4, 4.4, 5.4];
+const firedBursts = new Set();
+let prevLoopT = 0;
+let prevPetalsLeft = 21;
+
+const FONT_5X7 = {
+  H: ["10001","10001","10001","11111","10001","10001","10001"],
+  P: ["11110","10001","10001","11110","10000","10000","10000"],
+  N: ["10001","11001","10101","10011","10001","10001","10001"],
+  Y: ["10001","10001","01010","00100","00100","00100","00100"],
+  "2": ["01110","10001","00001","00110","01000","10000","11111"],
+  "0": ["01110","10001","10011","10101","11001","10001","01110"],
+  "7": ["11111","00001","00010","00100","01000","01000","01000"],
+  " ": ["000","000","000","000","000","000","000"]
+};
+
+function resetLoopEffects() {
+  prevPetalsLeft = 21;
+  pluckedPetals.length = 0;
+  fireworkShells.length = 0;
+  fireworkParticles.length = 0;
+  firedBursts.clear();
+  autoStarIdx = Math.floor(Math.random() * DAISIES.length);
+}
+
+const twinkleStars = [];
+const fireflies = [];
+function initAmbientPetals() {
+  if (twinkleStars.length === 0 && W > 0 && H > 0) {
+    for (let i = 0; i < 45; i++) {
+      twinkleStars.push({
+        x: Math.random() * W,
+        y: Math.random() * H,
+        phase: Math.random() * TAU,
+        speed: 1.5 + Math.random() * 2.5,
+        r: 0.8 + Math.random() * 1.3
+      });
+    }
+    for (let i = 0; i < 16; i++) {
+      fireflies.push({
+        ang: Math.random() * TAU,
+        rx: 90 + Math.random() * 140,
+        ry: 70 + Math.random() * 110,
+        speed: (0.25 + Math.random() * 0.45) * (i % 2 ? 1 : -1),
+        phase: Math.random() * TAU,
+        r: 1.8 + Math.random() * 1.8
+      });
+    }
+  }
+  if (ambientPetals.length > 0 || W <= 0 || H <= 0) return;
+  for (let i = 0; i < AMBIENT_COUNT; i++) {
+    ambientPetals.push({
+      x: Math.random() * W,
+      y: Math.random() * H,
+      vy: 22 + Math.random() * 26,
+      vx: -6 + Math.random() * 12,
+      size: 4.5 + Math.random() * 4.5,
+      rot: Math.random() * TAU,
+      vrot: (Math.random() - 0.5) * 1.8,
+      swayAmp: 12 + Math.random() * 18,
+      swayFreq: 0.7 + Math.random() * 1.1,
+      swayPhase: Math.random() * TAU,
+      kind: i % 5 === 0 ? "blossom" : "petal",
+      alpha: 0.42 + Math.random() * 0.4
+    });
+  }
+}
+
+function spawnPluckedPetal(originX, originY, petalIdx, daisyR = 46) {
+  const ang = (petalIdx / 21) * TAU - Math.PI * 0.5;
+  const dist = Math.max(22, daisyR * 0.72);
+  const ox = originX + Math.cos(ang) * dist;
+  const oy = originY + Math.sin(ang) * dist * 0.72;
+  pluckedPetals.push({
+    x: ox,
+    y: oy,
+    vx: Math.cos(ang) * (42 + Math.random() * 38) + (Math.random() - 0.5) * 18,
+    vy: Math.sin(ang) * 32 - 38 - Math.random() * 20,
+    rot: ang,
+    vrot: (Math.random() - 0.5) * 6,
+    size: Math.max(10, Math.min(17, daisyR * 0.24)) + Math.random() * 3,
+    life: 0,
+    maxLife: 2.4 + Math.random() * 0.6,
+    swayPhase: Math.random() * TAU
+  });
+}
+
+function spawnBurstParticles(bx, by, count, speedMin, speedMax, hueBase) {
+  for (let i = 0; i < count; i++) {
+    const ang = (i / count) * TAU + (Math.random() - 0.5) * 0.22;
+    const spd = speedMin + Math.random() * (speedMax - speedMin);
+    const hue = (hueBase + Math.random() * 75) % 360;
+    fireworkParticles.push({
+      x: bx,
+      y: by,
+      vx: Math.cos(ang) * spd,
+      vy: Math.sin(ang) * spd,
+      hue,
+      life: 0,
+      maxLife: 1.15 + Math.random() * 0.75,
+      trail: []
+    });
+  }
+}
+
+function launchFromStar(ox, oy, isPrimary) {
+  if (isPrimary) {
+    // Quả cầu lửa chính hóa thân từ nhụy hoa, phóng thẳng lên trời rồi nổ bung
+    fireworkShells.push({
+      x: ox,
+      y: oy,
+      sx: ox,
+      sy: oy,
+      tx: W * 0.5,
+      ty: H * 0.24,
+      elapsed: 0,
+      dur: 0.62,
+      hue: 45,
+      trail: []
+    });
+    for (let i = 0; i < 24; i++) {
+      const ang = -Math.PI * 0.5 + (Math.random() - 0.5) * Math.PI * 1.1;
+      const spd = 80 + Math.random() * 170;
+      fireworkParticles.push({
+        x: ox,
+        y: oy,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        hue: 38 + Math.random() * 25,
+        life: 0,
+        maxLife: 0.75 + Math.random() * 0.45,
+        trail: []
+      });
+    }
+  }
+  const shells = isPrimary ? 4 : 3;
+  for (let s = 0; s < shells; s++) {
+    const spreadX = (s - (shells - 1) / 2) * (W * 0.14) + (Math.random() - 0.5) * 60;
+    const tx = Math.max(W * 0.12, Math.min(W * 0.88, ox + spreadX));
+    const ty = H * (0.20 + Math.random() * 0.22);
+    const dur = 0.42 + Math.random() * 0.24;
+    fireworkShells.push({
+      x: ox,
+      y: oy,
+      sx: ox,
+      sy: oy,
+      tx,
+      ty,
+      t: 0,
+      dur,
+      hue: Math.random() * 360,
+      trail: []
+    });
+  }
+}
+
+function drawPetalShape(x, y, size, rot, alpha) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = "#f4f8ff";
+  ctx.beginPath();
+  ctx.moveTo(0, -size);
+  ctx.bezierCurveTo(size * 0.55, -size * 0.4, size * 0.48, size * 0.5, 0, size * 0.85);
+  ctx.bezierCurveTo(-size * 0.48, size * 0.5, -size * 0.55, -size * 0.4, 0, -size);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawMiniBlossom(x, y, size, rot, alpha) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = "#eef5ff";
+  for (let k = 0; k < 5; k++) {
+    const a = (k / 5) * TAU;
+    ctx.beginPath();
+    ctx.ellipse(Math.cos(a) * size * 0.55, Math.sin(a) * size * 0.55, size * 0.42, size * 0.24, a, 0, TAU);
+    ctx.fill();
+  }
+  ctx.fillStyle = "#ffd426";
+  ctx.beginPath();
+  ctx.arc(0, 0, size * 0.3, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawHpny2027(time, st) {
+  if (!st.hpnyActive) return;
+  const fade = smooth(st.hpnyElapsed / 0.45);
+  const text = "HPNY 2027";
+  const glyphs = text.split("").map(ch => FONT_5X7[ch] || FONT_5X7[" "]);
+  const totalCols = glyphs.reduce((acc, g) => acc + g[0].length, 0) + (glyphs.length - 1);
+  const pxSize = Math.max(3.5, Math.min(22, (W * 0.82) / totalCols, (H * 0.15) / 7));
+  const startX = (W - totalCols * pxSize) / 2;
+  const startY = Math.max(14, Math.min(H * 0.16, lastLayout.baseY + 12 - 7 * pxSize));
+  const pulse = 0.88 + 0.12 * Math.sin(time * 5.5);
+
+  ctx.save();
+  ctx.globalAlpha = fade * pulse;
+  ctx.font = `700 ${Math.max(8, pxSize * 1.15)}px ui-monospace, Menlo, Consolas, monospace`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  let colCursor = 0;
+  for (let gi = 0; gi < glyphs.length; gi++) {
+    const g = glyphs[gi];
+    const rows = g.length;
+    const cols = g[0].length;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        if (g[r][c] !== "1") continue;
+        const gx = startX + (colCursor + c + 0.5) * pxSize;
+        const gy = startY + (r + 0.5) * pxSize;
+        const hue = ((colCursor + c) * 14 + r * 22 - time * 180) % 360;
+        const color = `hsl(${hue < 0 ? hue + 360 : hue}, 95%, 65%)`;
+        ctx.fillStyle = color;
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 10;
+        const ch = text[gi] !== " " ? text[gi] : "*";
+        ctx.fillText(ch, gx, gy);
+      }
+    }
+    colCursor += cols + 1;
+  }
+  ctx.restore();
+}
+
+function updateAndDrawEffects(time, dt, st) {
+  initAmbientPetals();
+
+  if (selectedDaisyIdx === null && st.loopT < prevLoopT) {
+    resetLoopEffects();
+  }
+  prevLoopT = st.loopT;
+
+  const originX = starScreenPos.valid ? starScreenPos.x : W * 0.5;
+  const originY = starScreenPos.valid ? starScreenPos.y : H * 0.45;
+
+  // 1. Cánh hoa bị bứt rơi xuống theo trọng lực (chế độ tự động)
+  if (selectedDaisyIdx === null) {
+    if (st.loopT >= 6.4 && st.loopT < 10.7 && st.petalsLeft < prevPetalsLeft) {
+      for (let p = prevPetalsLeft; p > st.petalsLeft; p--) {
+        spawnPluckedPetal(originX, originY, p - 1);
+      }
+    }
+    prevPetalsLeft = st.petalsLeft;
+  }
+
+  // 1b. Hiệu ứng tụ năng lượng vào tâm nhụy trong 1s chờ trước khi phóng pháo hoa
+  if (st.waiting) {
+    const wp = smooth(st.waitProgress);
+    ctx.save();
+    const gRad = 22 + wp * 34;
+    const cg = ctx.createRadialGradient(originX, originY, 2, originX, originY, gRad);
+    cg.addColorStop(0, `rgba(255, 255, 230, ${0.4 + wp * 0.55})`);
+    cg.addColorStop(0.45, `rgba(255, 215, 60, ${0.25 + wp * 0.45})`);
+    cg.addColorStop(1, "rgba(255, 190, 30, 0)");
+    ctx.fillStyle = cg;
+    ctx.beginPath();
+    ctx.arc(originX, originY, gRad, 0, TAU);
+    ctx.fill();
+
+    // 12 tia sáng nhỏ hút xoáy vào tâm nhụy
+    for (let k = 0; k < 12; k++) {
+      const frac = 1 - ((st.waitProgress * 2.2 + k / 12) % 1);
+      const ang = (k / 12) * TAU + st.waitProgress * 3.5;
+      const dist = frac * 54 * (1 - wp * 0.35);
+      ctx.fillStyle = `rgba(255, 245, 140, ${0.85 * (1 - frac * 0.5)})`;
+      ctx.beginPath();
+      ctx.arc(originX + Math.cos(ang) * dist, originY + Math.sin(ang) * dist, 1.5 + (1 - frac) * 2.2, 0, TAU);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 2. Bắn pháo hoa từ nhụy hoa (đã chọn hoặc bông chính)
+  if (st.hpnyActive) {
+    for (let i = 0; i < FW_REL_TIMES.length; i++) {
+      const bt = FW_REL_TIMES[i];
+      if (st.hpnyElapsed >= bt && !firedBursts.has(i)) {
+        firedBursts.add(i);
+        launchFromStar(originX, originY, i === 0);
+      }
+    }
+  }
+
+  // Cập nhật & vẽ cánh hoa rơi lất phất toàn cảnh
+  for (const p of ambientPetals) {
+    p.y += p.vy * dt;
+    p.x += (p.vx + Math.sin(time * p.swayFreq + p.swayPhase) * p.swayAmp) * dt;
+    p.rot += p.vrot * dt;
+    if (p.y > H + 20) {
+      p.y = -20;
+      p.x = Math.random() * W;
+    }
+    if (p.x < -20) p.x = W + 20;
+    if (p.x > W + 20) p.x = -20;
+    if (p.kind === "blossom") drawMiniBlossom(p.x, p.y, p.size, p.rot, p.alpha);
+    else drawPetalShape(p.x, p.y, p.size, p.rot, p.alpha);
+  }
+
+  // Cập nhật & vẽ cánh hoa bị bứt rơi theo trọng lực
+  for (let i = pluckedPetals.length - 1; i >= 0; i--) {
+    const p = pluckedPetals[i];
+    p.life += dt;
+    if (p.life >= p.maxLife || p.y > H + 30) {
+      pluckedPetals.splice(i, 1);
+      continue;
+    }
+    p.vy += 320 * dt;
+    p.vx += Math.sin(p.life * 6 + p.swayPhase) * 35 * dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.rot += p.vrot * dt;
+    const alpha = clamp01(1 - p.life / p.maxLife);
+    drawPetalShape(p.x, p.y, p.size, p.rot, alpha * 0.92);
+  }
+
+  // 3. Nhụy hoa phát sáng tích tụ trong 1.0s chờ
+  if (st.waiting && starScreenPos.valid) {
+    const w = st.waitProgress;
+    const pulse = 0.5 + 0.5 * Math.sin(w * 18);
+    const rad = 22 + w * 26 + pulse * 10;
+    ctx.save();
+    const rg = ctx.createRadialGradient(originX, originY, 2, originX, originY, rad);
+    rg.addColorStop(0, "rgba(255, 252, 180, 0.85)");
+    rg.addColorStop(0.45, "rgba(255, 210, 50, 0.38)");
+    rg.addColorStop(1, "rgba(255, 180, 20, 0)");
+    ctx.fillStyle = rg;
+    ctx.beginPath();
+    ctx.arc(originX, originY, rad, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // 3b. Nhãn "Qua môn" / "Tạch" rõ nét cạnh bông hoa đang chọn
+  if (selectedDaisyIdx !== null && lastPluckedLabel && starScreenPos.valid) {
+    const labelAge = time - lastPluckLabelTime;
+    if (labelAge >= 0 && labelAge < 1.25) {
+      const alpha = clamp01(labelAge / 0.12) * clamp01((1.25 - labelAge) / 0.35);
+      const lfs = Math.max(18, Math.min(28, H * 0.03));
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.font = `700 ${lfs}px ui-monospace, Menlo, Consolas, monospace`;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      const tw = ctx.measureText(lastPluckedLabel).width;
+      const ds = daisyScreenPts[selectedDaisyIdx];
+      const offsetR = (ds && ds.valid ? ds.r : 40) * 0.85 + 14;
+      const lx = Math.max(16, Math.min(W - tw - 28, originX + offsetR));
+      const ly = Math.max(32, originY - 14 - labelAge * 20);
+      ctx.fillStyle = "rgba(15, 23, 42, 0.86)";
+      ctx.strokeStyle = lastPluckedLabel === "Qua môn" ? "rgba(253, 230, 138, 0.55)" : "rgba(203, 213, 225, 0.4)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.roundRect(lx - 12, ly - lfs * 0.9, tw + 24, lfs * 1.8, 9);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = lastPluckedLabel === "Qua môn" ? "#fde68a" : "#f1f5f9";
+      ctx.fillText(lastPluckedLabel, lx, ly + 1);
+      ctx.restore();
+    }
+  }
+
+  // 4. Cập nhật & vẽ tên lửa pháo hoa bay lên từ nhụy
+  ctx.save();
+  ctx.font = "700 13px ui-monospace, Menlo, Consolas, monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (let i = fireworkShells.length - 1; i >= 0; i--) {
+    const sh = fireworkShells[i];
+    sh.t += dt;
+    const u = clamp01(sh.t / sh.dur);
+    const ease = 1 - Math.pow(1 - u, 2);
+    sh.x = sh.sx + (sh.tx - sh.sx) * ease;
+    sh.y = sh.sy + (sh.ty - sh.sy) * ease;
+    sh.trail.push({ x: sh.x, y: sh.y });
+    if (sh.trail.length > 6) sh.trail.shift();
+
+    for (let k = 0; k < sh.trail.length; k++) {
+      const tr = sh.trail[k];
+      const a = (k + 1) / sh.trail.length;
+      ctx.fillStyle = `hsla(${sh.hue}, 95%, 72%, ${a * 0.9})`;
+      ctx.fillText(k === sh.trail.length - 1 ? "@" : "*", tr.x, tr.y);
+    }
+
+    if (u >= 1) {
+      spawnBurstParticles(sh.tx, sh.ty, 46, 75, 215, sh.hue);
+      fireworkShells.splice(i, 1);
+    }
+  }
+
+  // 5. Cập nhật & vẽ hạt pháo hoa bung tỏa + đuôi mờ dần (@ * + : .)
+  const drag = Math.pow(0.28, dt);
+  for (let i = fireworkParticles.length - 1; i >= 0; i--) {
+    const pt = fireworkParticles[i];
+    pt.life += dt;
+    if (pt.life >= pt.maxLife) {
+      fireworkParticles.splice(i, 1);
+      continue;
+    }
+    pt.trail.push({ x: pt.x, y: pt.y });
+    if (pt.trail.length > 5) pt.trail.shift();
+
+    pt.vx *= drag;
+    pt.vy = pt.vy * drag + 145 * dt;
+    pt.x += pt.vx * dt;
+    pt.y += pt.vy * dt;
+
+    const lifeRatio = pt.life / pt.maxLife;
+    const alpha = clamp01(1 - lifeRatio);
+    const charIdx = Math.min(FW_CHARS.length - 1, Math.floor(lifeRatio * FW_CHARS.length));
+
+    for (let k = 0; k < pt.trail.length; k++) {
+      const tr = pt.trail[k];
+      const ta = alpha * ((k + 1) / pt.trail.length) * 0.45;
+      ctx.fillStyle = `hsla(${pt.hue}, 95%, 65%, ${ta})`;
+      ctx.fillText(FW_CHARS[Math.min(FW_CHARS.length - 1, charIdx + 1)], tr.x, tr.y);
+    }
+    ctx.fillStyle = `hsla(${pt.hue}, 100%, 72%, ${alpha})`;
+    ctx.fillText(FW_CHARS[charIdx], pt.x, pt.y);
+  }
+  ctx.restore();
+
+  // 6. Chữ ASCII/pixel cầu vồng HPNY 2027
+  drawHpny2027(time, st);
+}
+
+// ============ CHỌN HOA, NGẮT CÁNH & VÒNG LẶP 3D ============
+function findDaisyAt(clientX, clientY) {
+  const rect = cv.getBoundingClientRect();
+  const mx = clientX - rect.left;
+  const my = clientY - rect.top;
+  let bestIdx = null;
+  let bestZ = -Infinity;
+  for (let i = 0; i < daisyScreenPts.length; i++) {
+    const d = daisyScreenPts[i];
+    if (!d.valid || d.r <= 0) continue;
+    const dist = Math.hypot(mx - d.x, my - d.y);
+    if (dist <= d.r * 1.15 && d.z > bestZ) {
+      bestZ = d.z;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+function selectDaisy(idx, nowSec) {
+  selectedDaisyIdx = idx;
+  selectedPetalsLeft = 21;
+  selectedPhase = "plucking";
+  lastPluckTime = nowSec;
+  lastPluckLabelTime = -999;
+  lastPluckedLabel = "";
+  pluckPulse = 0;
+  waitStartTime = 0;
+  fwStartTime = 0;
+  firedBursts.clear();
+  fireworkShells.length = 0;
+  fireworkParticles.length = 0;
+}
+
+function pluckNextPetal(nowSec) {
+  if (selectedDaisyIdx === null || selectedPetalsLeft <= 0) return;
+  selectedPetalsLeft--;
+  const pluckedCount = 21 - selectedPetalsLeft;
+  lastPluckedLabel = pluckedCount % 2 === 1 ? "Qua môn" : "Tạch";
+  selectedPhase = lastPluckedLabel;
+  lastPluckTime = nowSec;
+  lastPluckLabelTime = nowSec;
+  pluckPulse = 1.0;
+  pluckPulseTime = nowSec;
+
+  const ds = daisyScreenPts[selectedDaisyIdx];
+  const ox = ds && ds.valid ? ds.x : (starScreenPos.valid ? starScreenPos.x : W * 0.5);
+  const oy = ds && ds.valid ? ds.y : (starScreenPos.valid ? starScreenPos.y : H * 0.45);
+  spawnPluckedPetal(ox, oy, selectedPetalsLeft, ds && ds.valid ? ds.r : 36);
+
+  if (selectedPetalsLeft === 0) {
+    selectedPhase = "waiting";
+    waitStartTime = nowSec;
+  }
+}
+
+function exitZoom() {
+  if (selectedDaisyIdx === null) return;
+  selectedDaisyIdx = null;
+  selectedPhase = "in bloom";
+  lastPluckedLabel = "";
+  pluckPulse = 0;
+  firedBursts.clear();
+  fireworkShells.length = 0;
+  fireworkParticles.length = 0;
+  startTime = performance.now() - 3500;
+  prevLoopT = 3.5;
+  prevPetalsLeft = 21;
+}
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastFrameTime) / 1000);
+  lastFrameTime = now;
+  const time = (now - startTime) / 1000;
+
+  if (!dragging) {
+    if (!userControl) {
+      rotY = Math.sin(time * 0.55) * 0.18;
+      // Khi bó xong (~4.2s) thì nghiêng mặt hoa về phía trước (rotX âm) để thấy rõ toàn bộ 15 bông hoa
+      rotX = 0.04 - smooth((time - 3.8) / 1.0) * 0.32;
+    } else {
+      rotY += velY * dt;
+      velY *= Math.pow(0.08, dt);
+    }
+  }
+
+  if (pluckPulse > 0) {
+    pluckPulse *= Math.exp(-9 * dt);
+    if (pluckPulse < 0.005) pluckPulse = 0;
+  }
+
+  if (selectedDaisyIdx !== null) {
+    if (selectedPetalsLeft > 0) {
+      const idleDelay = selectedPetalsLeft === 21 ? 1.25 : 0.55;
+      if (time - lastPluckTime >= idleDelay) {
+        pluckNextPetal(time);
+      }
+    } else if (selectedPhase === "waiting" && time - waitStartTime >= 1.0) {
+      selectedPhase = "HPNY 2027";
+      fwStartTime = time;
+    }
+  }
+
+  const st = getState(time);
+
+  // Nội suy camera mượt: thu về toàn cảnh khi bắn pháo hoa HPNY 2027 để không cắt đầu/chân bó hoa
+  let targetX = CW / 2;
+  let targetY = CH * 0.50;
+  let targetZoom = 1;
+  if (selectedDaisyIdx !== null) {
+    if (selectedPhase === "HPNY 2027") {
+      targetX = CW / 2;
+      targetY = CH * 0.50;
+      targetZoom = 1.0;
+    } else {
+      const ds = daisyScreenPts[selectedDaisyIdx];
+      if (ds && ds.valid) {
+        targetX = ds.rawHiX;
+        targetY = ds.rawHiY;
+      }
+      targetZoom = 2.05;
+    }
+  } else {
+    targetX = CW / 2;
+    targetY = CH * 0.50;
+    targetZoom = 1.0;
+  }
+  const camK = 1 - Math.exp(-7 * dt);
+  cam.x += (targetX - cam.x) * camK;
+  cam.y += (targetY - cam.y) * camK;
+  cam.zoom += (targetZoom - cam.zoom) * camK;
+
+  renderBouquetPose(time, st);
+
+  ctx.fillStyle = "#040508";
+  ctx.fillRect(0, 0, W, H);
+  initAmbientPetals();
+  // Bầu trời sao lấp lánh nhẹ phía sau bó hoa
+  for (const s of twinkleStars) {
+    const a = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(time * s.speed + s.phase));
+    ctx.fillStyle = `rgba(210, 225, 255, ${a})`;
+    ctx.beginPath();
+    ctx.arc(s.x % W, s.y % H, s.r, 0, TAU);
+    ctx.fill();
+  }
+  drawAsciiMosaic(st);
+  updateAndDrawEffects(time, dt, st);
+
+  // Gợi ý nhẹ khi để lâu mà chưa chọn bông hoa nào
+  if (selectedDaisyIdx === null && time >= 6.5) {
+    const hintFade = smooth((time - 6.5) / 1.0);
+    const pulse = 0.55 + 0.45 * Math.sin(time * 2.4);
+    const hfs = Math.max(12, Math.min(18, W * 0.022));
+    const msg = W < 480 ? "✨ Chạm vào 1 bông hoa..." : "✨ Chạm vào một bông hoa để ngắt cánh...";
+    ctx.save();
+    ctx.globalAlpha = hintFade * pulse;
+    ctx.font = `500 ${hfs}px ui-monospace, Menlo, Consolas, monospace`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    ctx.fillStyle = "#fde68a";
+    ctx.shadowColor = "rgba(253, 230, 138, 0.55)";
+    ctx.shadowBlur = 10;
+    ctx.fillText(msg, W * 0.5, Math.max(hfs + 16, lastLayout.baseY + 8));
+    ctx.restore();
+  }
+  // Đom đóm vàng bay lượn nhẹ quanh bó hoa
+  const bCx = W * 0.5, bCy = H * 0.48;
+  for (const f of fireflies) {
+    const ang = f.ang + time * f.speed;
+    const fx = bCx + Math.cos(ang) * f.rx * Math.min(1.2, W / 800);
+    const fy = bCy + Math.sin(ang * 1.3 + f.phase) * f.ry * Math.min(1.2, H / 700);
+    const fa = 0.35 + 0.55 * (0.5 + 0.5 * Math.sin(time * 3.2 + f.phase));
+    ctx.save();
+    ctx.fillStyle = `rgba(255, 235, 130, ${fa})`;
+    ctx.shadowColor = "rgba(255, 215, 70, 0.9)";
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    ctx.arc(fx, fy, f.r, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  requestAnimationFrame(frame);
+}
+
+function restart() {
+  startTime = performance.now();
+  userControl = false;
+  rotY = 0;
+  rotX = 0.06;
+  velY = 0;
+  prevLoopT = 0;
+  selectedDaisyIdx = null;
+  hoverDaisyIdx = null;
+  selectedPetalsLeft = 21;
+  selectedPhase = "in bloom";
+  lastPluckedLabel = "";
+  pluckPulse = 0;
+  cam.x = CW / 2;
+  cam.y = CH * 0.50;
+  cam.zoom = 1;
+  resetLoopEffects();
+}
+cv.style.cursor = "grab";
+cv.addEventListener("pointerdown", e => {
+  dragging = true;
+  downX = e.clientX;
+  downY = e.clientY;
+  lastX = e.clientX;
+  lastY = e.clientY;
+  movedDist = 0;
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener("pointermove", e => {
+  if (!dragging) {
+    hoverDaisyIdx = findDaisyAt(e.clientX, e.clientY);
+    cv.style.cursor = hoverDaisyIdx !== null ? "pointer" : "grab";
+    return;
+  }
+  const dx = e.clientX - lastX;
+  const dy = e.clientY - lastY;
+  movedDist += Math.hypot(dx, dy);
+  if (movedDist > 5) {
+    userControl = true;
+    cv.style.cursor = "grabbing";
+    rotY += dx * 0.01;
+    rotX = Math.max(-0.45, Math.min(0.45, rotX + dy * 0.008));
+    velY = dx * 0.35;
+  }
+  lastX = e.clientX;
+  lastY = e.clientY;
+});
+cv.addEventListener("pointerup", e => {
+  dragging = false;
+  const nowSec = (performance.now() - startTime) / 1000;
+  if (movedDist <= 5) {
+    const hitIdx = findDaisyAt(e.clientX, e.clientY);
+    if (selectedDaisyIdx === null) {
+      if (hitIdx !== null) selectDaisy(hitIdx, nowSec);
+    } else if (selectedPetalsLeft > 0) {
+      pluckNextPetal(nowSec);
+    } else if (selectedPhase === "HPNY 2027" && hitIdx !== null && hitIdx !== selectedDaisyIdx) {
+      selectDaisy(hitIdx, nowSec);
+    }
+  }
+  hoverDaisyIdx = findDaisyAt(e.clientX, e.clientY);
+  cv.style.cursor = hoverDaisyIdx !== null ? "pointer" : "grab";
+});
+cv.addEventListener("dblclick", restart);
+window.addEventListener("keydown", e => {
+  if (e.key === "Escape") exitZoom();
+  else if (e.key.toLowerCase() === "r") restart();
+});
+
+fit();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
